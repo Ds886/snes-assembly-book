@@ -1,0 +1,83 @@
+name: Build and push OCI image
+
+on:
+  push:
+    branches:
+      - master
+    tags:
+      - "v*"
+  pull_request:
+  workflow_dispatch:
+
+env:
+  REGISTRY: ghcr.io
+  IMAGE_NAME: ${{ github.repository }}
+  LOCAL_IMAGE: localhost/snes-assembly-book:${{ github.sha }}
+
+permissions:
+  contents: read
+
+jobs:
+  build-and-push:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Install Podman
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes podman
+
+      - name: Log in to GitHub Container Registry
+        if: github.event_name != 'pull_request'
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          printf '%s' "$GHCR_TOKEN" | podman login "$REGISTRY" \
+            --username "${{ github.actor }}" \
+            --password-stdin
+
+      - name: Extract image metadata
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ${{ env.REGISTRY }}/${{ env.IMAGE_NAME }}
+          tags: |
+            type=ref,event=branch
+            type=ref,event=pr
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=sha
+            type=raw,value=latest,enable={{is_default_branch}}
+
+      - name: Build OCI image
+        env:
+          IMAGE_LABELS: ${{ steps.meta.outputs.labels }}
+        run: |
+          labels=()
+          while IFS= read -r label; do
+            [[ -n "$label" ]] && labels+=(--label "$label")
+          done <<< "$IMAGE_LABELS"
+
+          podman build \
+            --format oci \
+            --file ./Dockerfile \
+            --tag "$LOCAL_IMAGE" \
+            "${labels[@]}" \
+            .
+
+      - name: Push OCI image to GHCR
+        if: github.event_name != 'pull_request'
+        env:
+          IMAGE_TAGS: ${{ steps.meta.outputs.tags }}
+        run: |
+          while IFS= read -r tag; do
+            if [[ -n "$tag" ]]; then
+              podman push --format oci "$LOCAL_IMAGE" "docker://$tag"
+            fi
+          done <<< "$IMAGE_TAGS"
